@@ -89,6 +89,17 @@ extern void leveldb_delete(
     const char* key, size_t keylen,
     char** errptr);
 
+/* Delete all keys in the half-open interval [start_key, limit_key)
+ * according to the database comparator (byte-wise for the default
+ * comparator).  Returns an error (and makes no changes) if
+ * start_key >= limit_key. */
+extern void leveldb_delete_range(
+    leveldb_t* db,
+    const leveldb_writeoptions_t* options,
+    const char* start_key, size_t start_key_len,
+    const char* limit_key, size_t limit_key_len,
+    char** errptr);
+
 extern void leveldb_write(
     leveldb_t* db,
     const leveldb_writeoptions_t* options,
@@ -170,6 +181,12 @@ extern void leveldb_writebatch_put(
 extern void leveldb_writebatch_delete(
     leveldb_writebatch_t*,
     const char* key, size_t klen);
+/* Add a range deletion for [start, limit) to the batch.  The interval
+ * order is validated when the batch is submitted via leveldb_write. */
+extern void leveldb_writebatch_delete_range(
+    leveldb_writebatch_t*,
+    const char* start_key, size_t start_key_len,
+    const char* limit_key, size_t limit_key_len);
 extern void leveldb_writebatch_iterate(
     leveldb_writebatch_t*,
     void* state,

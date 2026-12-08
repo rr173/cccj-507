@@ -7,6 +7,7 @@
 #include "db/filename.h"
 #include "db/db_impl.h"
 #include "db/dbformat.h"
+#include "db/range_del.h"
 #include "leveldb/env.h"
 #include "leveldb/iterator.h"
 #include "port/port.h"
@@ -49,11 +50,12 @@ class DBIter: public Iterator {
   };
 
   DBIter(DBImpl* db, const Comparator* cmp, Iterator* iter, SequenceNumber s,
-         uint32_t seed)
+         uint32_t seed, RangeDelAggregator* range_dels)
       : db_(db),
         user_comparator_(cmp),
         iter_(iter),
         sequence_(s),
+        range_dels_(range_dels),
         direction_(kForward),
         valid_(false),
         rnd_(seed),
@@ -61,6 +63,7 @@ class DBIter: public Iterator {
   }
   virtual ~DBIter() {
     delete iter_;
+    delete range_dels_;
   }
   virtual bool Valid() const { return valid_; }
   virtual Slice key() const {
@@ -112,6 +115,7 @@ class DBIter: public Iterator {
   const Comparator* const user_comparator_;
   Iterator* const iter_;
   SequenceNumber const sequence_;
+  RangeDelAggregator* const range_dels_;  // Owned; may be NULL
 
   Status status_;
   std::string saved_key_;     // == current key when direction_==kReverse
@@ -184,10 +188,21 @@ void DBIter::FindNextUserEntry(bool skipping, std::string* skip) {
           SaveKey(ikey.user_key, skip);
           skipping = true;
           break;
+        case kTypeRangeDeletion:
+          // The tombstone itself is never a user-visible key; coverage is
+          // evaluated through range_dels_ for the point entries below.
+          break;
         case kTypeValue:
           if (skipping &&
               user_comparator_->Compare(ikey.user_key, *skip) <= 0) {
-            // Entry hidden
+            // Entry hidden by a same-key deletion chain
+          } else if (range_dels_ != NULL &&
+                     range_dels_->HiddenByNewerRangeDelete(
+                         ikey.user_key, ikey.sequence)) {
+            // Entry is covered by a range deletion with a larger sequence
+            // number.  Skip older versions of this same user key as well.
+            SaveKey(ikey.user_key, skip);
+            skipping = true;
           } else {
             valid_ = true;
             saved_key_.clear();
@@ -232,42 +247,74 @@ void DBIter::Prev() {
 void DBIter::FindPrevUserEntry() {
   assert(direction_ == kReverse);
 
-  ValueType value_type = kTypeDeletion;
+  // The backward scan visits each user key's versions from oldest to
+  // newest, so the last candidate recorded for a key is its newest
+  // visible operation.  We keep the winning candidate in locals and only
+  // publish it to saved_key_/saved_value_ once range-deletion filtering has
+  // confirmed it is visible.
+  ValueType winner_type = kTypeDeletion;
+  SequenceNumber winner_seq = 0;
+  std::string winner_key;
+  std::string winner_value;
+
   if (iter_->Valid()) {
     do {
       ParsedInternalKey ikey;
       if (ParseKey(&ikey) && ikey.sequence <= sequence_) {
-        if ((value_type != kTypeDeletion) &&
-            user_comparator_->Compare(ikey.user_key, saved_key_) < 0) {
-          // We encountered a non-deleted value in entries for previous keys,
-          break;
-        }
-        value_type = ikey.type;
-        if (value_type == kTypeDeletion) {
-          saved_key_.clear();
-          ClearSavedValue();
-        } else {
-          Slice raw_value = iter_->value();
-          if (saved_value_.capacity() > raw_value.size() + 1048576) {
-            std::string empty;
-            swap(empty, saved_value_);
+        if (winner_type == kTypeValue &&
+            user_comparator_->Compare(ikey.user_key, winner_key) < 0) {
+          // The iterator reached an entry for a strictly smaller user key:
+          // winner_key is fully resolved.  Yield it unless a range deletion
+          // newer than its winning value hides it; in that case discard the
+          // winner and keep scanning backwards for the previous key.
+          if (range_dels_ == NULL ||
+              !range_dels_->HiddenByNewerRangeDelete(winner_key, winner_seq)) {
+            saved_key_ = winner_key;
+            saved_value_ = winner_value;
+            valid_ = true;
+            return;
           }
-          SaveKey(ExtractUserKey(iter_->key()), &saved_key_);
-          saved_value_.assign(raw_value.data(), raw_value.size());
+          winner_type = kTypeDeletion;
+          winner_seq = 0;
+          winner_key.clear();
+          winner_value.clear();
+          ClearSavedValue();
+          // Fall through and process this smaller-key entry as the new
+          // candidate.
+        }
+
+        if (ikey.type == kTypeRangeDeletion) {
+          // Range tombstones are preloaded in range_dels_; they are never
+          // yielded as user keys and do not replace the point winner.
+        } else if (ikey.type == kTypeDeletion) {
+          winner_type = kTypeDeletion;
+          winner_seq = ikey.sequence;
+          winner_key.clear();
+          winner_value.clear();
+        } else {  // kTypeValue
+          winner_type = kTypeValue;
+          winner_seq = ikey.sequence;
+          winner_key.assign(ikey.user_key.data(), ikey.user_key.size());
+          Slice raw_value = iter_->value();
+          winner_value.assign(raw_value.data(), raw_value.size());
         }
       }
       iter_->Prev();
     } while (iter_->Valid());
   }
 
-  if (value_type == kTypeDeletion) {
-    // End
+  if (winner_type == kTypeValue &&
+      (range_dels_ == NULL ||
+       !range_dels_->HiddenByNewerRangeDelete(winner_key, winner_seq))) {
+    saved_key_ = winner_key;
+    saved_value_ = winner_value;
+    valid_ = true;
+  } else {
+    // End: no visible previous user key.
     valid_ = false;
     saved_key_.clear();
     ClearSavedValue();
     direction_ = kForward;
-  } else {
-    valid_ = true;
   }
 }
 
@@ -310,8 +357,10 @@ Iterator* NewDBIterator(
     const Comparator* user_key_comparator,
     Iterator* internal_iter,
     SequenceNumber sequence,
-    uint32_t seed) {
-  return new DBIter(db, user_key_comparator, internal_iter, sequence, seed);
+    uint32_t seed,
+    RangeDelAggregator* range_dels) {
+  return new DBIter(db, user_key_comparator, internal_iter, sequence, seed,
+                    range_dels);
 }
 
 }  // namespace leveldb

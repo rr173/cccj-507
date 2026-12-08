@@ -68,6 +68,22 @@ class DB {
   // Note: consider setting options.sync = true.
   virtual Status Delete(const WriteOptions& options, const Slice& key) = 0;
 
+  // Remove all entries with user keys in the half-open interval
+  // [begin, end) according to the database comparator (byte-wise order for
+  // the default comparator; arbitrary binary keys are supported).
+  //
+  // This is a convenience wrapper around a WriteBatch containing a single
+  // WriteBatch::DeleteRange operation; the range deletion is committed
+  // atomically with the same durability guarantees as Write.  Applications
+  // that need to combine a range deletion with other updates should use
+  // WriteBatch::DeleteRange and DB::Write instead.
+  //
+  // Returns InvalidArgument (and makes no changes) if begin compares
+  // greater than or equal to end.
+  // Note: consider setting options.sync = true.
+  virtual Status DeleteRange(const WriteOptions& options,
+                             const Slice& begin, const Slice& end);
+
   // Apply the specified updates to the database.
   // Returns OK on success, non-OK on failure.
   // Note: consider setting options.sync = true.

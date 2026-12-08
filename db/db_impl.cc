@@ -17,6 +17,7 @@
 #include "db/log_reader.h"
 #include "db/log_writer.h"
 #include "db/memtable.h"
+#include "db/range_del.h"
 #include "db/table_cache.h"
 #include "db/version_set.h"
 #include "db/write_batch_internal.h"
@@ -47,6 +48,34 @@ struct DBImpl::Writer {
 
   explicit Writer(port::Mutex* mu) : cv(mu) { }
 };
+
+namespace {
+
+// Validates every DeleteRange record in a batch against the database
+// comparator.  A reversed/empty interval makes the whole batch invalid
+// before it is written to the WAL or applied to the memtable, so a failed
+// submit has no partial effect.
+class RangeOrderValidator : public WriteBatch::Handler {
+ public:
+  const Comparator* cmp;
+  Status status;
+
+  explicit RangeOrderValidator(const Comparator* c) : cmp(c) { }
+
+  virtual void Put(const Slice& /*key*/, const Slice& /*value*/) { }
+  virtual void Delete(const Slice& /*key*/) { }
+  virtual void RangeDelete(const Slice& begin, const Slice& end) {
+    if (cmp->Compare(begin, end) >= 0) {
+      if (status.ok()) {
+        status = Status::InvalidArgument(
+            "DeleteRange requires begin < end (according to the "
+            "database comparator)");
+      }
+    }
+  }
+};
+
+}  // namespace
 
 struct DBImpl::CompactionState {
   Compaction* const compaction;
@@ -913,6 +942,14 @@ Status DBImpl::DoCompactionWork(CompactionState* compact) {
   std::string current_user_key;
   bool has_current_user_key = false;
   SequenceNumber last_sequence_for_key = kMaxSequenceNumber;
+
+  // Range tombstones present in the compaction inputs.  We collect them as
+  // the merged stream reaches their begin key (which precedes every covered
+  // key in forward order) and use them to drop covered point entries.
+  // Tombstones themselves are always carried into the output so that the
+  // deletion intent survives into lower levels and future compactions.
+  RangeDelAggregator range_dels(user_comparator(), kMaxSequenceNumber);
+
   for (; input->Valid() && !shutting_down_.Acquire_Load(); ) {
     // Prioritize immutable compaction work
     if (has_imm_.NoBarrier_Load() != NULL) {
@@ -952,7 +989,15 @@ Status DBImpl::DoCompactionWork(CompactionState* compact) {
         last_sequence_for_key = kMaxSequenceNumber;
       }
 
-      if (last_sequence_for_key <= compact->smallest_snapshot) {
+      if (ikey.type == kTypeRangeDeletion) {
+        // Range tombstones are collected for the coverage rule below and
+        // are ALWAYS carried into the compaction output.  In particular,
+        // rule (A) must not drop one just because a newer point operation
+        // targets its begin key: that point write only supersedes the
+        // tombstone for the single begin key, not for the whole interval.
+        // The entry value is the raw exclusive end key.
+        range_dels.Add(ikey.user_key, input->value(), ikey.sequence);
+      } else if (last_sequence_for_key <= compact->smallest_snapshot) {
         // Hidden by an newer entry for same user key
         drop = true;    // (A)
       } else if (ikey.type == kTypeDeletion &&
@@ -965,6 +1010,14 @@ Status DBImpl::DoCompactionWork(CompactionState* compact) {
         //     smaller sequence numbers will be dropped in the next
         //     few iterations of this loop (by rule (A) above).
         // Therefore this deletion marker is obsolete and can be dropped.
+        drop = true;
+      } else if (range_dels.DropPointForRangeDelete(
+                     ikey.user_key, ikey.sequence,
+                     compact->smallest_snapshot)) {
+        // The point entry is covered by a range tombstone in these inputs
+        // that is newer than the entry and visible to the oldest live
+        // snapshot.  The tombstone is carried into the output and will mask
+        // the dropped record for all readers.
         drop = true;
       }
 
@@ -1131,16 +1184,39 @@ Status DBImpl::Get(const ReadOptions& options,
   // Unlock while reading from files and memtables
   {
     mutex_.Unlock();
+
+    // Collect all range tombstones visible at this snapshot from the
+    // memtables and every SST of the current version.  This is independent
+    // of the point lookup below and is what makes Get consistent with
+    // iteration even when a range spans many files.
+    RangeDelAggregator range_dels(user_comparator(), snapshot);
+    range_dels.AddMemTable(mem);
+    if (imm != NULL) {
+      range_dels.AddMemTable(imm);
+    }
+    range_dels.AddVersion(current, options);
+
     // First look in the memtable, then in the immutable memtable (if any).
     LookupKey lkey(key, snapshot);
-    if (mem->Get(lkey, value, &s)) {
+    SequenceNumber found_seq = 0;
+    if (mem->Get(lkey, value, &s, &found_seq)) {
       // Done
-    } else if (imm != NULL && imm->Get(lkey, value, &s)) {
+    } else if (imm != NULL && imm->Get(lkey, value, &s, &found_seq)) {
       // Done
     } else {
-      s = current->Get(options, lkey, value, &stats);
+      s = current->Get(options, lkey, value, &stats, &found_seq);
       have_stat_update = true;
     }
+
+    // A found point value is only visible if no range tombstone with a
+    // larger sequence number covers the key.  Point deletions already
+    // produce NotFound above; a newer Put after the range delete has a
+    // larger sequence and passes this check.
+    if (s.ok() &&
+        range_dels.HiddenByNewerRangeDelete(key, found_seq)) {
+      s = Status::NotFound(Slice());
+    }
+
     mutex_.Lock();
   }
 
@@ -1157,12 +1233,42 @@ Iterator* DBImpl::NewIterator(const ReadOptions& options) {
   SequenceNumber latest_snapshot;
   uint32_t seed;
   Iterator* iter = NewInternalIterator(options, &latest_snapshot, &seed);
-  return NewDBIterator(
-      this, user_comparator(), iter,
+  const SequenceNumber snapshot =
       (options.snapshot != NULL
        ? reinterpret_cast<const SnapshotImpl*>(options.snapshot)->number_
-       : latest_snapshot),
-      seed);
+       : latest_snapshot);
+  RangeDelAggregator* range_dels = NewRangeDelAggregator(options, snapshot);
+  return NewDBIterator(
+      this, user_comparator(), iter, snapshot, seed, range_dels);
+}
+
+RangeDelAggregator* DBImpl::NewRangeDelAggregator(
+    const ReadOptions& options, SequenceNumber snapshot) {
+  MemTable* mem;
+  MemTable* imm;
+  Version* current;
+  {
+    MutexLock l(&mutex_);
+    mem = mem_;
+    imm = imm_;
+    current = versions_->current();
+    mem->Ref();
+    if (imm != NULL) imm->Ref();
+    current->Ref();
+  }
+
+  RangeDelAggregator* range_dels =
+      new RangeDelAggregator(user_comparator(), snapshot);
+  range_dels->AddMemTable(mem);
+  if (imm != NULL) {
+    range_dels->AddMemTable(imm);
+  }
+  range_dels->AddVersion(current, options);
+
+  mem->Unref();
+  if (imm != NULL) imm->Unref();
+  current->Unref();
+  return range_dels;
 }
 
 void DBImpl::RecordReadSample(Slice key) {
@@ -1191,7 +1297,26 @@ Status DBImpl::Delete(const WriteOptions& options, const Slice& key) {
   return DB::Delete(options, key);
 }
 
+Status DBImpl::DeleteRange(const WriteOptions& options,
+                            const Slice& begin, const Slice& end) {
+  return DB::DeleteRange(options, begin, end);
+}
+
 Status DBImpl::Write(const WriteOptions& options, WriteBatch* my_batch) {
+  // Validate range-deletion intervals before taking the write queue or
+  // touching the WAL/memtable.  This guarantees that an invalid batch fails
+  // atomically with no partial effect.
+  if (my_batch != NULL) {
+    RangeOrderValidator validator(user_comparator());
+    Status iterate_status = my_batch->Iterate(&validator);
+    if (!iterate_status.ok()) {
+      return iterate_status;
+    }
+    if (!validator.status.ok()) {
+      return validator.status;
+    }
+  }
+
   Writer w(&mutex_);
   w.batch = my_batch;
   w.sync = options.sync;
@@ -1482,6 +1607,13 @@ Status DB::Put(const WriteOptions& opt, const Slice& key, const Slice& value) {
 Status DB::Delete(const WriteOptions& opt, const Slice& key) {
   WriteBatch batch;
   batch.Delete(key);
+  return Write(opt, &batch);
+}
+
+Status DB::DeleteRange(const WriteOptions& opt, const Slice& begin,
+                       const Slice& end) {
+  WriteBatch batch;
+  batch.DeleteRange(begin, end);
   return Write(opt, &batch);
 }
 

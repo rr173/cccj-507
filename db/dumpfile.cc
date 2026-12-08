@@ -185,6 +185,15 @@ Status DumpTable(Env* env, const std::string& fname, WritableFile* dst) {
         r += "del";
       } else if (key.type == kTypeValue) {
         r += "val";
+      } else if (key.type == kTypeRangeDeletion) {
+        r += "range-del [";
+        AppendEscapedStringTo(&r, key.user_key);
+        r += ", ";
+        AppendEscapedStringTo(&r, iter->value());
+        r += ")";
+        dst->Append(r);
+        r.clear();
+        continue;
       } else {
         AppendNumberTo(&r, key.type);
       }

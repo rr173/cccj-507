@@ -17,6 +17,7 @@
 #include "table/two_level_iterator.h"
 #include "util/coding.h"
 #include "util/logging.h"
+#include "util/mutexlock.h"
 
 namespace leveldb {
 
@@ -250,6 +251,47 @@ void Version::AddIterators(const ReadOptions& options,
   }
 }
 
+const std::vector<RangeTombstone>& Version::GetRangeTombstones(
+    const ReadOptions& options) {
+  {
+    MutexLock l(&range_del_mu_);
+    if (range_dels_built_) {
+      return range_dels_;
+    }
+  }
+
+  // Build the list outside the cache lock: scanning tables may perform IO.
+  // A concurrent caller may build the same list; publication below is
+  // idempotent because a published Version never changes its files.
+  std::vector<RangeTombstone> found;
+  for (int level = 0; level < config::kNumLevels; level++) {
+    for (size_t i = 0; i < files_[level].size(); i++) {
+      FileMetaData* f = files_[level][i];
+      Iterator* it =
+          vset_->table_cache_->NewIterator(options, f->number, f->file_size);
+      for (it->SeekToFirst(); it->Valid(); it->Next()) {
+        ParsedInternalKey ikey;
+        if (ParseInternalKey(it->key(), &ikey) &&
+            ikey.type == kTypeRangeDeletion) {
+          // Value of a range-deletion entry is the raw exclusive end key.
+          found.emplace_back(ikey.user_key, it->value(), ikey.sequence);
+        }
+      }
+      // The normal Get/Iterator paths surface table IO/corruption errors;
+      // this cache is only the list of tombstones and is safe to populate
+      // from whatever entries were readable.
+      delete it;
+    }
+  }
+
+  MutexLock l(&range_del_mu_);
+  if (!range_dels_built_) {
+    range_dels_.swap(found);
+    range_dels_built_ = true;
+  }
+  return range_dels_;
+}
+
 // Callback from TableCache::Get()
 namespace {
 enum SaverState {
@@ -263,6 +305,7 @@ struct Saver {
   const Comparator* ucmp;
   Slice user_key;
   std::string* value;
+  SequenceNumber* found_sequence;
 };
 }
 static void SaveValue(void* arg, const Slice& ikey, const Slice& v) {
@@ -272,6 +315,9 @@ static void SaveValue(void* arg, const Slice& ikey, const Slice& v) {
     s->state = kCorrupt;
   } else {
     if (s->ucmp->Compare(parsed_key.user_key, s->user_key) == 0) {
+      if (s->found_sequence != NULL) {
+        *s->found_sequence = parsed_key.sequence;
+      }
       s->state = (parsed_key.type == kTypeValue) ? kFound : kDeleted;
       if (s->state == kFound) {
         s->value->assign(v.data(), v.size());
@@ -332,11 +378,16 @@ void Version::ForEachOverlapping(Slice user_key, Slice internal_key,
 Status Version::Get(const ReadOptions& options,
                     const LookupKey& k,
                     std::string* value,
-                    GetStats* stats) {
+                    GetStats* stats,
+                    SequenceNumber* found_sequence) {
   Slice ikey = k.internal_key();
   Slice user_key = k.user_key();
   const Comparator* ucmp = vset_->icmp_.user_comparator();
   Status s;
+
+  if (found_sequence != NULL) {
+    *found_sequence = 0;
+  }
 
   stats->seek_file = NULL;
   stats->seek_file_level = -1;
@@ -405,6 +456,7 @@ Status Version::Get(const ReadOptions& options,
       saver.ucmp = ucmp;
       saver.user_key = user_key;
       saver.value = value;
+      saver.found_sequence = found_sequence;
       s = vset_->table_cache_->Get(options, f->number, f->file_size,
                                    ikey, &saver, SaveValue);
       if (!s.ok()) {

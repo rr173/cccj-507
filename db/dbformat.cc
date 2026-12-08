@@ -11,7 +11,7 @@ namespace leveldb {
 
 static uint64_t PackSequenceAndType(uint64_t seq, ValueType t) {
   assert(seq <= kMaxSequenceNumber);
-  assert(t <= kValueTypeForSeek);
+  assert(t <= kTypeRangeDeletion);
   return (seq << 8) | t;
 }
 

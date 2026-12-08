@@ -22,6 +22,7 @@ class TableCache;
 class Version;
 class VersionEdit;
 class VersionSet;
+class RangeDelAggregator;
 
 class DBImpl : public DB {
  public:
@@ -31,6 +32,8 @@ class DBImpl : public DB {
   // Implementations of the DB interface
   virtual Status Put(const WriteOptions&, const Slice& key, const Slice& value);
   virtual Status Delete(const WriteOptions&, const Slice& key);
+  virtual Status DeleteRange(const WriteOptions& options,
+                              const Slice& begin, const Slice& end);
   virtual Status Write(const WriteOptions& options, WriteBatch* updates);
   virtual Status Get(const ReadOptions& options,
                      const Slice& key,
@@ -72,6 +75,12 @@ class DBImpl : public DB {
   Iterator* NewInternalIterator(const ReadOptions&,
                                 SequenceNumber* latest_snapshot,
                                 uint32_t* seed);
+
+  // Build a RangeDelAggregator containing all range tombstones visible at
+  // `snapshot` from the active/immutable memtables and the current version.
+  // The returned object is owned by the caller.
+  RangeDelAggregator* NewRangeDelAggregator(const ReadOptions& options,
+                                            SequenceNumber snapshot);
 
   Status NewDB();
 

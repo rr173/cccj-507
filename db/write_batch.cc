@@ -9,6 +9,7 @@
 // record :=
 //    kTypeValue varstring varstring         |
 //    kTypeDeletion varstring
+//    kTypeRangeDeletion varstring varstring  (begin, end; [begin, end))
 // varstring :=
 //    len: varint32
 //    data: uint8[len]
@@ -33,6 +34,11 @@ WriteBatch::WriteBatch() {
 WriteBatch::~WriteBatch() { }
 
 WriteBatch::Handler::~Handler() { }
+
+void WriteBatch::Handler::RangeDelete(const Slice& begin, const Slice& end) {
+  (void)begin;
+  (void)end;
+}
 
 void WriteBatch::Clear() {
   rep_.clear();
@@ -68,6 +74,16 @@ Status WriteBatch::Iterate(Handler* handler) const {
           return Status::Corruption("bad WriteBatch Delete");
         }
         break;
+      case kTypeRangeDeletion: {
+        Slice end;
+        if (GetLengthPrefixedSlice(&input, &key) &&
+            GetLengthPrefixedSlice(&input, &end)) {
+          handler->RangeDelete(key, end);
+        } else {
+          return Status::Corruption("bad WriteBatch RangeDelete");
+        }
+        break;
+      }
       default:
         return Status::Corruption("unknown WriteBatch tag");
     }
@@ -108,6 +124,13 @@ void WriteBatch::Delete(const Slice& key) {
   PutLengthPrefixedSlice(&rep_, key);
 }
 
+void WriteBatch::DeleteRange(const Slice& begin, const Slice& end) {
+  WriteBatchInternal::SetCount(this, WriteBatchInternal::Count(this) + 1);
+  rep_.push_back(static_cast<char>(kTypeRangeDeletion));
+  PutLengthPrefixedSlice(&rep_, begin);
+  PutLengthPrefixedSlice(&rep_, end);
+}
+
 namespace {
 class MemTableInserter : public WriteBatch::Handler {
  public:
@@ -120,6 +143,12 @@ class MemTableInserter : public WriteBatch::Handler {
   }
   virtual void Delete(const Slice& key) {
     mem_->Add(sequence_, kTypeDeletion, key, Slice());
+    sequence_++;
+  }
+  virtual void RangeDelete(const Slice& begin, const Slice& end) {
+    // Store the range tombstone as an internal entry keyed by `begin`
+    // with the exclusive endpoint `end` as its value.
+    mem_->Add(sequence_, kTypeRangeDeletion, begin, end);
     sequence_++;
   }
 };

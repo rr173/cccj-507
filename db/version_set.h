@@ -19,6 +19,7 @@
 #include <set>
 #include <vector>
 #include "db/dbformat.h"
+#include "db/range_del.h"
 #include "db/version_edit.h"
 #include "port/port.h"
 #include "port/thread_annotations.h"
@@ -71,7 +72,7 @@ class Version {
     int seek_file_level;
   };
   Status Get(const ReadOptions&, const LookupKey& key, std::string* val,
-             GetStats* stats);
+             GetStats* stats, SequenceNumber* found_sequence = NULL);
 
   // Adds "stats" into the current state.  Returns true if a new
   // compaction may need to be triggered, false otherwise.
@@ -83,6 +84,13 @@ class Version {
   // bytes.  Returns true if a new compaction may need to be triggered.
   // REQUIRES: lock is held
   bool RecordReadSample(Slice key);
+
+  // Return all range-deletion tombstones stored in the SST files of this
+  // version.  The list is built lazily (scanning the files once) and cached
+  // because a published Version is immutable.  Safe to call without the DB
+  // mutex; performs file IO.
+  const std::vector<RangeTombstone>& GetRangeTombstones(
+      const ReadOptions& options);
 
   // Reference count management (so Versions do not disappear out from
   // under live iterators)
@@ -147,12 +155,20 @@ class Version {
   double compaction_score_;
   int compaction_level_;
 
+  // Lazily built cache of range-deletion tombstones in this version's
+  // tables.  Guarded by range_del_mu_; range_dels_ is published once and
+  // never mutated afterwards.
+  port::Mutex range_del_mu_;
+  bool range_dels_built_;
+  std::vector<RangeTombstone> range_dels_;
+
   explicit Version(VersionSet* vset)
       : vset_(vset), next_(this), prev_(this), refs_(0),
         file_to_compact_(NULL),
         file_to_compact_level_(-1),
         compaction_score_(-1),
-        compaction_level_(-1) {
+        compaction_level_(-1),
+        range_dels_built_(false) {
   }
 
   ~Version();

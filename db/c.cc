@@ -185,6 +185,18 @@ void leveldb_delete(
   SaveError(errptr, db->rep->Delete(options->rep, Slice(key, keylen)));
 }
 
+void leveldb_delete_range(
+    leveldb_t* db,
+    const leveldb_writeoptions_t* options,
+    const char* start_key, size_t start_key_len,
+    const char* limit_key, size_t limit_key_len,
+    char** errptr) {
+  SaveError(errptr,
+            db->rep->DeleteRange(options->rep,
+                                 Slice(start_key, start_key_len),
+                                 Slice(limit_key, limit_key_len)));
+}
+
 
 void leveldb_write(
     leveldb_t* db,
@@ -357,6 +369,14 @@ void leveldb_writebatch_delete(
     leveldb_writebatch_t* b,
     const char* key, size_t klen) {
   b->rep.Delete(Slice(key, klen));
+}
+
+void leveldb_writebatch_delete_range(
+    leveldb_writebatch_t* b,
+    const char* start_key, size_t start_key_len,
+    const char* limit_key, size_t limit_key_len) {
+  b->rep.DeleteRange(Slice(start_key, start_key_len),
+                     Slice(limit_key, limit_key_len));
 }
 
 void leveldb_writebatch_iterate(
