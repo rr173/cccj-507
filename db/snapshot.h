@@ -39,6 +39,15 @@ class SnapshotList {
   SnapshotImpl* oldest() const { assert(!empty()); return list_.next_; }
   SnapshotImpl* newest() const { assert(!empty()); return list_.prev_; }
 
+  // Returns true iff "s" is a live snapshot currently owned by this list.
+  // Used by snapshot_copy.cc to validate caller-supplied snapshots.
+  bool Contains(const SnapshotImpl* s) const {
+    for (const SnapshotImpl* x = list_.next_; x != &list_; x = x->next_) {
+      if (x == s) return true;
+    }
+    return false;
+  }
+
   const SnapshotImpl* New(SequenceNumber seq) {
     SnapshotImpl* s = new SnapshotImpl;
     s->number_ = seq;

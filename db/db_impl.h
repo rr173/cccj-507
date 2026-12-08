@@ -14,6 +14,7 @@
 #include "leveldb/env.h"
 #include "port/port.h"
 #include "port/thread_annotations.h"
+#include "snapshot_copy/snapshot_copy_internal.h"
 
 namespace leveldb {
 
@@ -66,6 +67,44 @@ class DBImpl : public DB {
   // Samples are taken approximately once every config::kReadBytesPeriod
   // bytes.
   void RecordReadSample(Slice key);
+
+  // --- Snapshot copy support (implemented in
+  //     snapshot_copy/snapshot_copy.cc together with the public
+  //     CopySnapshot() API) ---
+
+  // Validates that "snap" is a live snapshot of this DB and returns its
+  // sequence number.  Also verifies the DB uses the bytewise comparator,
+  // since the copied MANIFEST records a comparator name that must match on
+  // reopen.
+  Status SnapshotCopy_ValidateSnapshot(const Snapshot* snap,
+                                       SequenceNumber* snapshot_seq);
+
+  // REQUIRES: mutex_ held.  Copies the current version's file set into
+  // *out (metadata copied by value) and sets *next_file_number to one more
+  // than the largest file number in use.  Newer-than-snapshot filtering is
+  // done later by an exact per-entry scan, not here.
+  void SnapshotCopy_CaptureFiles(SequenceNumber snapshot_seq,
+                                 std::vector<SnapshotCopyFile>* out,
+                                 uint64_t* next_file_number);
+
+  // Atomically forces every memtable whose contents may include entries at
+  // or below "snapshot_seq" into SST files, then waits for the resulting
+  // background flush(es) to finish, all while holding mutex_.  On return no
+  // entry with sequence <= snapshot_seq remains in mem_/imm_, so the
+  // on-disk version fully represents the snapshot.  Concurrent writers
+  // block on mutex_ only for the short memtable switch; their later writes
+  // land in a fresh memtable/WAL and are excluded from the captured view.
+  Status SnapshotCopy_FlushForSnapshot(SequenceNumber snapshot_seq);
+
+  // Accessors used by snapshot_copy.cc (kept out of the public DB API).
+  Env* SnapshotCopy_env() const { return env_; }
+  const std::string& SnapshotCopy_dbname() const { return dbname_; }
+  port::Mutex* SnapshotCopy_mutex() const {
+    return const_cast<port::Mutex*>(&mutex_);
+  }
+  const InternalKeyComparator& SnapshotCopy_internal_comparator() const {
+    return internal_comparator_;
+  }
 
  private:
   friend class DB;

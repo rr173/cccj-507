@@ -118,6 +118,11 @@ class Version {
 
   int NumFiles(int level) const { return files_[level].size(); }
 
+  // Snapshot copy support: read-only access to one level's file list.
+  const std::vector<FileMetaData*>& SnapshotCopy_FilesAt(int level) const {
+    return files_[level];
+  }
+
   // Return a human readable string that describes this version's contents.
   std::string DebugString() const;
 

@@ -1288,6 +1288,121 @@ void DBImpl::ReleaseSnapshot(const Snapshot* s) {
   snapshots_.Delete(reinterpret_cast<const SnapshotImpl*>(s));
 }
 
+Status DBImpl::SnapshotCopy_ValidateSnapshot(const Snapshot* snap,
+                                             SequenceNumber* snapshot_seq) {
+  if (snap == NULL) {
+    return Status::InvalidArgument("CopySnapshot: snapshot is NULL");
+  }
+  const SnapshotImpl* impl = reinterpret_cast<const SnapshotImpl*>(snap);
+  if (internal_comparator_.user_comparator() != BytewiseComparator()) {
+    return Status::InvalidArgument(
+        "CopySnapshot: only the default leveldb.BytewiseComparator is "
+        "supported");
+  }
+  MutexLock l(&mutex_);
+  if (!snapshots_.Contains(impl)) {
+    return Status::InvalidArgument(
+        "CopySnapshot: snapshot is not live on this database (already "
+        "released or belongs to another DB)");
+  }
+  *snapshot_seq = impl->number_;
+  return Status::OK();
+}
+
+void DBImpl::SnapshotCopy_CaptureFiles(
+    SequenceNumber snapshot_seq,
+    std::vector<SnapshotCopyFile>* out,
+    uint64_t* next_file_number) {
+  (void)snapshot_seq;  // newer-than-snapshot filtering is done per entry
+  mutex_.AssertHeld();
+  Version* current = versions_->current();
+  uint64_t max_number = 0;
+  for (int level = 0; level < config::kNumLevels; level++) {
+    // files_ is private to Version; the read-only accessor
+    // SnapshotCopy_FilesAt() exposes exactly what the copy needs.
+    const std::vector<FileMetaData*>& files =
+        current->SnapshotCopy_FilesAt(level);
+    for (size_t i = 0; i < files.size(); i++) {
+      FileMetaData* f = files[i];
+      SnapshotCopyFile entry;
+      entry.level = level;
+      entry.number = f->number;
+      entry.file_size = f->file_size;
+      entry.smallest = f->smallest;
+      entry.largest = f->largest;
+      // Whether the file holds entries newer than the snapshot cannot be
+      // decided from boundary keys alone: a compaction may have merged
+      // post-snapshot entries into a table whose smallest internal key
+      // still carries an old sequence.  snapshot_copy.cc opens every table
+      // and classifies it by an exact per-entry scan, hard linking only
+      // tables whose entries are all <= snapshot_seq.
+      out->push_back(entry);
+      if (f->number > max_number) max_number = f->number;
+    }
+  }
+  *next_file_number = max_number + 1;
+}
+
+Status DBImpl::SnapshotCopy_FlushForSnapshot(
+    SequenceNumber snapshot_seq) {
+  mutex_.AssertHeld();
+  (void)snapshot_seq;
+
+  // This method runs entirely under mutex_, which is also what every
+  // writer needs.  Therefore no client write can land in mem_ while we are
+  // in here: the worst a concurrent writer can do is block on the mutex
+  // until we return.  Background compaction, by contrast, releases the
+  // mutex while doing file IO and is allowed to proceed.
+  //
+  // Invariant we establish before returning:
+  //   imm_ == NULL and mem_ is empty.
+  // When that holds, every entry already assigned a sequence number
+  // (in particular every entry with seq <= snapshot_seq) has been flushed
+  // into an SST and recorded in a Version, so the on-disk files fully
+  // represent the snapshot.  Writes that begin after we release the mutex
+  // go into the then-active memtable and are excluded from the captured
+  // file set.
+
+  // First, let any previously scheduled immutable flush finish.
+  while (imm_ != NULL && bg_error_.ok()) {
+    bg_cv_.Wait();
+  }
+  if (!bg_error_.ok()) return bg_error_;
+  if (imm_ != NULL) return bg_error_;
+
+  // If the active memtable holds data, switch it to immutable (creating a
+  // fresh WAL + empty memtable) and wait for the scheduled flush.  The
+  // mutex is held the whole time, so no client write can enter the fresh
+  // memtable before we return; hence at most one switch is ever needed.
+  if (mem_ != NULL && mem_->ApproximateMemoryUsage() > 0) {
+    assert(imm_ == NULL);
+    assert(versions_->PrevLogNumber() == 0);
+    const uint64_t new_log_number = versions_->NewFileNumber();
+    WritableFile* lfile = NULL;
+    Status ws =
+        env_->NewWritableFile(LogFileName(dbname_, new_log_number), &lfile);
+    if (!ws.ok()) {
+      versions_->ReuseFileNumber(new_log_number);
+      return ws;
+    }
+    delete log_;
+    delete logfile_;
+    logfile_ = lfile;
+    logfile_number_ = new_log_number;
+    log_ = new log::Writer(lfile);
+    imm_ = mem_;
+    has_imm_.Release_Store(imm_);
+    mem_ = new MemTable(internal_comparator_);
+    mem_->Ref();
+    MaybeScheduleCompaction();
+
+    while (imm_ != NULL && bg_error_.ok()) {
+      bg_cv_.Wait();
+    }
+  }
+  return bg_error_;
+}
+
 // Convenience methods
 Status DBImpl::Put(const WriteOptions& o, const Slice& key, const Slice& val) {
   return DB::Put(o, key, val);
