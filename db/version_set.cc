@@ -158,9 +158,9 @@ bool SomeFileOverlapsRange(
 
 // An internal iterator.  For a given version/level pair, yields
 // information about the files in the level.  For a given entry, key()
-// is the largest key that occurs in the file, and value() is an
-// 16-byte value containing the file number and file size, both
-// encoded using EncodeFixed64.
+// is the largest key that occurs in the file, and value() is a 24-byte
+// value containing the file number, file size, and the file's global
+// sequence number (0 for ordinary tables), each encoded as EncodeFixed64.
 class Version::LevelFileNumIterator : public Iterator {
  public:
   LevelFileNumIterator(const InternalKeyComparator& icmp,
@@ -199,6 +199,7 @@ class Version::LevelFileNumIterator : public Iterator {
     assert(Valid());
     EncodeFixed64(value_buf_, (*flist_)[index_]->number);
     EncodeFixed64(value_buf_+8, (*flist_)[index_]->file_size);
+    EncodeFixed64(value_buf_+16, (*flist_)[index_]->global_seqno);
     return Slice(value_buf_, sizeof(value_buf_));
   }
   virtual Status status() const { return Status::OK(); }
@@ -207,21 +208,25 @@ class Version::LevelFileNumIterator : public Iterator {
   const std::vector<FileMetaData*>* const flist_;
   uint32_t index_;
 
-  // Backing store for value().  Holds the file number and size.
-  mutable char value_buf_[16];
+  // Backing store for value().  Holds the file number, size and the
+  // table's global sequence number.
+  mutable char value_buf_[24];
 };
 
 static Iterator* GetFileIterator(void* arg,
                                  const ReadOptions& options,
                                  const Slice& file_value) {
   TableCache* cache = reinterpret_cast<TableCache*>(arg);
-  if (file_value.size() != 16) {
-    return NewErrorIterator(
-        Status::Corruption("FileReader invoked with unexpected value"));
-  } else {
+  if (file_value.size() == 16 || file_value.size() == 24) {
+    const SequenceNumber global_seqno =
+        (file_value.size() == 24) ? DecodeFixed64(file_value.data() + 16) : 0;
     return cache->NewIterator(options,
                               DecodeFixed64(file_value.data()),
-                              DecodeFixed64(file_value.data() + 8));
+                              DecodeFixed64(file_value.data() + 8),
+                              NULL, global_seqno);
+  } else {
+    return NewErrorIterator(
+        Status::Corruption("FileReader invoked with unexpected value"));
   }
 }
 
@@ -238,7 +243,8 @@ void Version::AddIterators(const ReadOptions& options,
   for (size_t i = 0; i < files_[0].size(); i++) {
     iters->push_back(
         vset_->table_cache_->NewIterator(
-            options, files_[0][i]->number, files_[0][i]->file_size));
+            options, files_[0][i]->number, files_[0][i]->file_size,
+            NULL, files_[0][i]->global_seqno));
   }
 
   // For levels > 0, we can use a concatenating iterator that sequentially
@@ -268,7 +274,8 @@ const std::vector<RangeTombstone>& Version::GetRangeTombstones(
     for (size_t i = 0; i < files_[level].size(); i++) {
       FileMetaData* f = files_[level][i];
       Iterator* it =
-          vset_->table_cache_->NewIterator(options, f->number, f->file_size);
+          vset_->table_cache_->NewIterator(options, f->number, f->file_size,
+                                           NULL, f->global_seqno);
       for (it->SeekToFirst(); it->Valid(); it->Next()) {
         ParsedInternalKey ikey;
         if (ParseInternalKey(it->key(), &ikey) &&
@@ -458,7 +465,8 @@ Status Version::Get(const ReadOptions& options,
       saver.value = value;
       saver.found_sequence = found_sequence;
       s = vset_->table_cache_->Get(options, f->number, f->file_size,
-                                   ikey, &saver, SaveValue);
+                                   ikey, &saver, SaveValue,
+                                   f->global_seqno);
       if (!s.ok()) {
         return s;
       }
@@ -1065,6 +1073,20 @@ Status VersionSet::Recover(bool *save_manifest) {
     log_number_ = log_number;
     prev_log_number_ = prev_log_number;
 
+    // Stream-ingest tables store one table-wide sequence number that may be
+    // the database's true last sequence even when no WAL record and no
+    // explicit LastSequence edit survived (the table can be the only live
+    // data).  Without this, a reopened database would expose last_sequence 0
+    // and hide every ingested entry behind its own snapshot horizon.
+    for (int level = 0; level < config::kNumLevels; level++) {
+      const std::vector<FileMetaData*>& fl = v->files_[level];
+      for (size_t i = 0; i < fl.size(); i++) {
+        if (fl[i]->global_seqno > last_sequence_) {
+          last_sequence_ = fl[i]->global_seqno;
+        }
+      }
+    }
+
     // See if we can reuse the existing MANIFEST file.
     if (ReuseManifest(dscname, current)) {
       // No need to save new manifest
@@ -1172,7 +1194,11 @@ Status VersionSet::WriteSnapshot(log::Writer* log) {
     const std::vector<FileMetaData*>& files = current_->files_[level];
     for (size_t i = 0; i < files.size(); i++) {
       const FileMetaData* f = files[i];
-      edit.AddFile(level, f->number, f->file_size, f->smallest, f->largest);
+      // Preserve the table-wide sequence number across a MANIFEST rewrite;
+      // without it, stream-ingest tables would lose their commit sequence
+      // after reopen and become invisible to snapshots.
+      edit.AddFileWithGlobalSeqno(level, f->number, f->file_size,
+                                  f->smallest, f->largest, f->global_seqno);
     }
   }
 
@@ -1223,7 +1249,8 @@ uint64_t VersionSet::ApproximateOffsetOf(Version* v, const InternalKey& ikey) {
         // approximate offset of "ikey" within the table.
         Table* tableptr;
         Iterator* iter = table_cache_->NewIterator(
-            ReadOptions(), files[i]->number, files[i]->file_size, &tableptr);
+            ReadOptions(), files[i]->number, files[i]->file_size, &tableptr,
+            files[i]->global_seqno);
         if (tableptr != NULL) {
           result += tableptr->ApproximateOffsetOf(ikey.Encode());
         }
@@ -1323,8 +1350,12 @@ Iterator* VersionSet::MakeInputIterator(Compaction* c) {
       if (c->level() + which == 0) {
         const std::vector<FileMetaData*>& files = c->inputs_[which];
         for (size_t i = 0; i < files.size(); i++) {
+          // Forward the table-wide sequence so stream-ingest tables are
+          // merged with their real commit sequence instead of the on-disk
+          // placeholder 0 (which would leak them to every old snapshot).
           list[num++] = table_cache_->NewIterator(
-              options, files[i]->number, files[i]->file_size);
+              options, files[i]->number, files[i]->file_size,
+              NULL, files[i]->global_seqno);
         }
       } else {
         // Create concatenating iterator for the files from this level

@@ -6,6 +6,7 @@
 #define STORAGE_LEVELDB_INCLUDE_TABLE_H_
 
 #include <stdint.h>
+#include "db/dbformat.h"
 #include "leveldb/iterator.h"
 
 namespace leveldb {
@@ -45,7 +46,13 @@ class Table {
   // Returns a new iterator over the table contents.
   // The result of NewIterator() is initially invalid (caller must
   // call one of the Seek methods on the iterator before using it).
-  Iterator* NewIterator(const ReadOptions&) const;
+  //
+  // When "global_seqno" is non-zero the table is a stream-ingest table
+  // whose entries carry the placeholder sequence number 0; the iterator
+  // presents each internal key with that placeholder replaced by
+  // "global_seqno".
+  Iterator* NewIterator(const ReadOptions&,
+                        SequenceNumber global_seqno = 0) const;
 
   // Given a key, return an approximate byte offset in the file where
   // the data for that key begins (or would begin if the key were
@@ -69,7 +76,8 @@ class Table {
   Status InternalGet(
       const ReadOptions&, const Slice& key,
       void* arg,
-      void (*handle_result)(void* arg, const Slice& k, const Slice& v));
+      void (*handle_result)(void* arg, const Slice& k, const Slice& v),
+      SequenceNumber global_seqno = 0);
 
 
   void ReadMeta(const Footer& footer);

@@ -159,12 +159,26 @@ static void ReleaseBlock(void* arg, void* h) {
   cache->Release(handle);
 }
 
+// Context passed to the two-level iterator's block callback.  Allocated per
+// NewIterator() call and released through the returned iterator's cleanup
+// hook, so the shared, cached Table itself stays immutable.
+struct BlockReaderContext {
+  Table* table;
+  SequenceNumber global_seqno;  // 0 for ordinary tables
+};
+
+static void DeleteBlockReaderContext(void* arg, void* /*ignored*/) {
+  delete reinterpret_cast<BlockReaderContext*>(arg);
+}
+
 // Convert an index iterator value (i.e., an encoded BlockHandle)
 // into an iterator over the contents of the corresponding block.
 Iterator* Table::BlockReader(void* arg,
                              const ReadOptions& options,
                              const Slice& index_value) {
-  Table* table = reinterpret_cast<Table*>(arg);
+  BlockReaderContext* ctx = reinterpret_cast<BlockReaderContext*>(arg);
+  Table* table = ctx->table;
+  const SequenceNumber global_seqno = ctx->global_seqno;
   Cache* block_cache = table->rep_->options.block_cache;
   Block* block = NULL;
   Cache::Handle* cache_handle = NULL;
@@ -205,7 +219,15 @@ Iterator* Table::BlockReader(void* arg,
 
   Iterator* iter;
   if (block != NULL) {
-    iter = block->NewIterator(table->rep_->options.comparator);
+    // The Block itself is shared/cached without any sequence rewrite; the
+    // global-seqno view is created per iterator here, so two tables sharing
+    // a block offset can still apply different table-wide sequences.
+    if (global_seqno == 0) {
+      iter = block->NewIterator(table->rep_->options.comparator);
+    } else {
+      iter = block->NewGlobalSeqnoIterator(table->rep_->options.comparator,
+                                           global_seqno);
+    }
     if (cache_handle == NULL) {
       iter->RegisterCleanup(&DeleteBlock, block, NULL);
     } else {
@@ -217,15 +239,22 @@ Iterator* Table::BlockReader(void* arg,
   return iter;
 }
 
-Iterator* Table::NewIterator(const ReadOptions& options) const {
-  return NewTwoLevelIterator(
+Iterator* Table::NewIterator(const ReadOptions& options,
+                             SequenceNumber global_seqno) const {
+  BlockReaderContext* ctx = new BlockReaderContext;
+  ctx->table = const_cast<Table*>(this);
+  ctx->global_seqno = global_seqno;
+  Iterator* result = NewTwoLevelIterator(
       rep_->index_block->NewIterator(rep_->options.comparator),
-      &Table::BlockReader, const_cast<Table*>(this), options);
+      &Table::BlockReader, ctx, options);
+  result->RegisterCleanup(&DeleteBlockReaderContext, ctx, NULL);
+  return result;
 }
 
 Status Table::InternalGet(const ReadOptions& options, const Slice& k,
                           void* arg,
-                          void (*saver)(void*, const Slice&, const Slice&)) {
+                          void (*saver)(void*, const Slice&, const Slice&),
+                          SequenceNumber global_seqno) {
   Status s;
   Iterator* iiter = rep_->index_block->NewIterator(rep_->options.comparator);
   iiter->Seek(k);
@@ -238,9 +267,15 @@ Status Table::InternalGet(const ReadOptions& options, const Slice& k,
         !filter->KeyMayMatch(handle.offset(), k)) {
       // Not found
     } else {
-      Iterator* block_iter = BlockReader(this, options, iiter->value());
+      BlockReaderContext ctx;
+      ctx.table = this;
+      ctx.global_seqno = global_seqno;
+      Iterator* block_iter = BlockReader(&ctx, options, iiter->value());
       block_iter->Seek(k);
       if (block_iter->Valid()) {
+        // The block iterator already presents the rewritten key for
+        // global-seqno tables, so the caller's saver receives the exact
+        // internal key that belongs in the merged read stream.
         (*saver)(arg, block_iter->key(), block_iter->value());
       }
       s = block_iter->status();

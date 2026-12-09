@@ -27,6 +27,7 @@
 #include "leveldb/table.h"
 #include "leveldb/table_builder.h"
 #include "port/port.h"
+#include "stream_ingest/stream_ingest_internal.h"
 #include "table/block.h"
 #include "table/merger.h"
 #include "table/two_level_iterator.h"
@@ -312,6 +313,13 @@ Status DBImpl::Recover(VersionEdit* edit, bool *save_manifest) {
   if (!s.ok()) {
     return s;
   }
+
+  // Sweep staging SSTs left behind by a StreamIngest that crashed (or was
+  // killed) before its MANIFEST commit.  Such files are unreferenced by any
+  // version and must never become visible; their existence also proves no
+  // commit for them was persisted, because a successful commit renames them
+  // to a numbered .ldb first.
+  IngestCleanupStagingFiles(this);
 
   if (!env_->FileExists(CurrentFileName(dbname_))) {
     if (options_.create_if_missing) {

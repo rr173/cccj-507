@@ -15,6 +15,7 @@
 #include "port/port.h"
 #include "port/thread_annotations.h"
 #include "snapshot_copy/snapshot_copy_internal.h"
+#include "stream_ingest/stream_ingest_internal.h"
 
 namespace leveldb {
 
@@ -105,6 +106,56 @@ class DBImpl : public DB {
   const InternalKeyComparator& SnapshotCopy_internal_comparator() const {
     return internal_comparator_;
   }
+
+  // --- Stream ingest support (implemented in
+  //     stream_ingest/stream_ingest.cc together with the public
+  //     StreamIngest() API) ---
+
+  // Accessors used by stream_ingest.cc.
+  Env* Ingest_env() const { return env_; }
+  const std::string& Ingest_dbname() const { return dbname_; }
+  const Options& Ingest_options() const { return options_; }
+  const InternalKeyComparator& Ingest_internal_comparator() const {
+    return internal_comparator_;
+  }
+  TableCache* Ingest_table_cache() const { return table_cache_; }
+  VersionSet* Ingest_version_set() const { return versions_; }
+
+  // Allocate final file numbers for the staged SSTs and remember them as
+  // pending outputs so obsolete-file sweeps cannot remove them while the
+  // renames are in flight.  REQUIRES: mutex_ held.
+  void IngestReserveFileNumbers(std::vector<IngestFile>* files)
+      EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
+  // Force the active and immutable memtables (every write committed before
+  // the ingest) into SST files and wait for the flushes to finish, all under
+  // mutex_.  Called before allocating ingest file numbers so that the
+  // ingested tables are the highest-numbered level-0 files.  L0 point
+  // lookups assume a higher file number means newer data; without this
+  // flush, a memtable flushed after the number allocation could out-number
+  // an ingested table and wrongly shadow it even though its entries carry
+  // smaller sequence numbers.  REQUIRES: mutex_ held.
+  Status IngestFlushPendingWrites() EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
+  // Block until every background compaction/flush scheduled or running at
+  // entry has finished.  Called before allocating ingest file numbers so no
+  // compaction can act on a pre-ingest Version and race the ingested tables'
+  // file numbers or the obsolete-file sweeps.  REQUIRES: mutex_ held; the
+  // condition wait releases it while the background thread works.
+  void IngestWaitForBackgroundIdle() EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
+  // Atomically commit the staged files: every file in "files" (already
+  // renamed to its final .ldb name and fsynced) is added to level 0 in one
+  // VersionEdit, tagged with a single freshly allocated commit sequence
+  // number.  On failure the database state is unchanged; the caller removes
+  // the physical files.  REQUIRES: mutex_ held on entry.
+  Status IngestCommitFiles(const std::vector<IngestFile>& files)
+      EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
+  // Forget the reservations made by IngestReserveFileNumbers().  REQUIRES:
+  // mutex_ held.
+  void IngestReleaseFileNumbers(const std::vector<IngestFile>& files)
+      EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
  private:
   friend class DB;

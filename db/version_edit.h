@@ -22,7 +22,20 @@ struct FileMetaData {
   InternalKey smallest;       // Smallest internal key served by table
   InternalKey largest;        // Largest internal key served by table
 
-  FileMetaData() : refs(0), allowed_seeks(1 << 30), file_size(0) { }
+  // When non-zero, every entry in this table stores the placeholder
+  // sequence number 0 in its internal key but must be interpreted as
+  // carrying this single, table-wide sequence number (and the value type
+  // stored in the tag byte).  Used by stream_ingest: externally built SSTs
+  // are committed atomically at one sequence number without having to
+  // rewrite their contents.  Zero means ordinary per-entry sequence
+  // numbers.  Persisted via VersionEdit tag kNewFileGlobalSeqno (10).
+  uint64_t global_seqno;
+
+  FileMetaData()
+      : refs(0),
+        allowed_seeks(1 << 30),
+        file_size(0),
+        global_seqno(0) { }
 };
 
 class VersionEdit {
@@ -68,6 +81,23 @@ class VersionEdit {
     f.file_size = file_size;
     f.smallest = smallest;
     f.largest = largest;
+    new_files_.push_back(std::make_pair(level, f));
+  }
+
+  // Same as AddFile(), but the table's entries carry the table-wide
+  // sequence number "global_seqno" instead of per-entry sequences (used by
+  // stream-ingest; global_seqno == 0 behaves exactly like AddFile()).
+  void AddFileWithGlobalSeqno(int level, uint64_t file,
+                              uint64_t file_size,
+                              const InternalKey& smallest,
+                              const InternalKey& largest,
+                              uint64_t global_seqno) {
+    FileMetaData f;
+    f.number = file;
+    f.file_size = file_size;
+    f.smallest = smallest;
+    f.largest = largest;
+    f.global_seqno = global_seqno;
     new_files_.push_back(std::make_pair(level, f));
   }
 

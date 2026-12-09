@@ -88,6 +88,16 @@ endif
 STATIC_LIBOBJECTS := $(addprefix $(STATIC_OUTDIR)/, $(SOURCES:.cc=.o))
 STATIC_MEMENVOBJECTS := $(addprefix $(STATIC_OUTDIR)/, $(MEMENV_SOURCES:.cc=.o))
 
+# Stream-ingest feature module.  db_impl.cc references its symbols
+# unconditionally, so its object is part of the static library.  The SST
+# builder helper (stream_ingest/ingest_helper.cc) is a standalone
+# executable and is intentionally not compiled into the library.
+# It is appended LAST so single-pass archive/link ordering resolves
+# db_impl.o -> stream_ingest.o references without link groups.
+STREAM_INGEST_INCLUDE := -Istream_ingest/include
+STREAM_INGEST_OBJ := $(STATIC_OUTDIR)/stream_ingest/stream_ingest.o
+STATIC_LIBOBJECTS += $(STREAM_INGEST_OBJ)
+
 DEVICE_LIBOBJECTS := $(addprefix $(DEVICE_OUTDIR)/, $(SOURCES:.cc=.o))
 DEVICE_MEMENVOBJECTS := $(addprefix $(DEVICE_OUTDIR)/, $(MEMENV_SOURCES:.cc=.o))
 
@@ -287,6 +297,10 @@ else
 $(STATIC_OUTDIR)/libleveldb.a:$(STATIC_LIBOBJECTS)
 	rm -f $@
 	$(AR) -rs $@ $(STATIC_LIBOBJECTS)
+
+$(STREAM_INGEST_OBJ): stream_ingest/stream_ingest.cc $(STATIC_OUTDIR)
+	mkdir -p $(STATIC_OUTDIR)/stream_ingest
+	$(CXX) $(CXXFLAGS) $(STREAM_INGEST_INCLUDE) -c stream_ingest/stream_ingest.cc -o $@
 
 $(STATIC_OUTDIR)/libmemenv.a:$(STATIC_MEMENVOBJECTS)
 	rm -f $@

@@ -7,6 +7,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "db/dbformat.h"
 #include "leveldb/iterator.h"
 
 namespace leveldb {
@@ -23,6 +24,14 @@ class Block {
 
   size_t size() const { return size_; }
   Iterator* NewIterator(const Comparator* comparator);
+
+  // Like NewIterator(), but rewrites every yielded internal key's trailing
+  // 8-byte tag to carry the table-wide sequence number "global_seqno" (the
+  // value-type byte is preserved).  Used for stream-ingest tables whose
+  // on-disk entries store the placeholder sequence number 0.  The rewrite
+  // happens here, on the fully reconstructed (prefix-decompressed) key.
+  Iterator* NewGlobalSeqnoIterator(const Comparator* comparator,
+                                   SequenceNumber global_seqno);
 
  private:
   uint32_t NumRestarts() const;

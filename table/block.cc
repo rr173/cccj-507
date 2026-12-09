@@ -265,4 +265,102 @@ Iterator* Block::NewIterator(const Comparator* cmp) {
   }
 }
 
+namespace {
+
+// Wraps a fully decoded block iterator and presents every internal key with
+// its placeholder sequence number 0 replaced by a table-wide sequence
+// number.  Ordering is unchanged because all entries in one ingested table
+// share that single sequence and have distinct user keys.
+//
+// Seek() must reproduce the snapshot-visibility rule that an ordinary table
+// gets for free from per-entry sequence numbers: a point lookup seeks with
+// target (user_key, snapshot, kTypeValue).  An entry whose table-wide
+// sequence is greater than the snapshot must be invisible, so when the
+// matching user key is found but is too new we step past it.  Relying only
+// on the underlying Seek would be wrong because the physical entry carries
+// sequence 0 and would otherwise look visible at every snapshot.
+class GlobalSeqnoBlockIterator : public Iterator {
+ public:
+  GlobalSeqnoBlockIterator(Iterator* base, SequenceNumber global_seqno)
+      : base_(base), global_seqno_(global_seqno) { }
+  virtual ~GlobalSeqnoBlockIterator() { delete base_; }
+
+  virtual bool Valid() const { return base_->Valid(); }
+  virtual void SeekToFirst() { base_->SeekToFirst(); Rewrite(); }
+  virtual void SeekToLast() { base_->SeekToLast(); Rewrite(); }
+  virtual void Seek(const Slice& target) {
+    ParsedInternalKey parsed;
+    if (!ParseInternalKey(target, &parsed)) {
+      base_->Seek(target);
+      Rewrite();
+      return;
+    }
+    // The physical entries carry placeholder sequence 0, so a plain Seek with
+    // the real (user_key, snapshot) target can overshoot the matching entry
+    // (its seq 0 sorts before the target's snapshot number) and land on the
+    // following user key.  Seek instead to the earliest internal key for the
+    // same user key, which is independent of sequence number.
+    InternalKey user_start(parsed.user_key, kMaxSequenceNumber,
+                           kValueTypeForSeek);
+    base_->Seek(user_start.Encode());
+    if (global_seqno_ > parsed.sequence) {
+      // The whole table is newer than this read snapshot.  Skip the target
+      // user key (and any duplicate of it) to land on the next user key, or
+      // on invalid, exactly as an ordinary table would when no visible
+      // version of that user key exists at this snapshot.
+      while (base_->Valid()) {
+        ParsedInternalKey landed;
+        if (!ParseInternalKey(base_->key(), &landed) ||
+            landed.user_key.compare(parsed.user_key) != 0) {
+          break;
+        }
+        base_->Next();
+      }
+    }
+    Rewrite();
+  }
+  virtual void Next() { base_->Next(); Rewrite(); }
+  virtual void Prev() { base_->Prev(); Rewrite(); }
+  virtual Slice key() const {
+    assert(Valid());
+    return Slice(rewritten_.data(), rewritten_.size());
+  }
+  virtual Slice value() const { return base_->value(); }
+  virtual Status status() const { return base_->status(); }
+
+ private:
+  void Rewrite() {
+    if (!base_->Valid()) {
+      rewritten_.clear();
+      return;
+    }
+    const Slice k = base_->key();
+    assert(k.size() >= 8);
+    rewritten_.assign(k.data(), k.size());
+    const ValueType type = static_cast<ValueType>(
+        DecodeFixed64(rewritten_.data() + rewritten_.size() - 8) & 0xff);
+    EncodeFixed64(&rewritten_[rewritten_.size() - 8],
+                  (global_seqno_ << 8) | static_cast<uint64_t>(type));
+  }
+
+  Iterator* const base_;
+  const SequenceNumber global_seqno_;
+  std::string rewritten_;
+};
+
+}  // namespace
+
+Iterator* Block::NewGlobalSeqnoIterator(const Comparator* cmp,
+                                        SequenceNumber global_seqno) {
+  if (size_ < sizeof(uint32_t)) {
+    return NewErrorIterator(Status::Corruption("bad block contents"));
+  }
+  const uint32_t num_restarts = NumRestarts();
+  if (num_restarts == 0) {
+    return NewEmptyIterator();
+  }
+  return new GlobalSeqnoBlockIterator(
+      new Iter(cmp, data_, restart_offset_, num_restarts), global_seqno);
+}
+
 }  // namespace leveldb

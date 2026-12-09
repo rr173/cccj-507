@@ -30,19 +30,27 @@ class TableCache {
   // the returned iterator.  The returned "*tableptr" object is owned by
   // the cache and should not be deleted, and is valid for as long as the
   // returned iterator is live.
+  //
+  // If "global_seqno" is non-zero, the table is one produced by
+  // stream-ingest whose entries all carry the placeholder sequence number 0;
+  // the returned iterator rewrites every internal key's 8-byte tag so that
+  // the entry appears to carry "global_seqno" (its value type is kept).
   Iterator* NewIterator(const ReadOptions& options,
                         uint64_t file_number,
                         uint64_t file_size,
-                        Table** tableptr = NULL);
+                        Table** tableptr = NULL,
+                        SequenceNumber global_seqno = 0);
 
   // If a seek to internal key "k" in specified file finds an entry,
-  // call (*handle_result)(arg, found_key, found_value).
+  // call (*handle_result)(arg, found_key, found_value).  Global-seqno
+  // tables are supported through the same rewrite as NewIterator().
   Status Get(const ReadOptions& options,
              uint64_t file_number,
              uint64_t file_size,
              const Slice& k,
              void* arg,
-             void (*handle_result)(void*, const Slice&, const Slice&));
+             void (*handle_result)(void*, const Slice&, const Slice&),
+             SequenceNumber global_seqno = 0);
 
   // Evict any entry for the specified file number
   void Evict(uint64_t file_number);

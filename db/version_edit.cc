@@ -20,7 +20,11 @@ enum Tag {
   kDeletedFile          = 6,
   kNewFile              = 7,
   // 8 was used for large value refs
-  kPrevLogNumber        = 9
+  kPrevLogNumber        = 9,
+  // Optional table-wide sequence number for the preceding kNewFile entry.
+  // Absence (or value 0) means the file's entries carry their own sequence
+  // numbers.  Added by the stream-ingest feature.
+  kNewFileGlobalSeqno   = 10
 };
 
 void VersionEdit::Clear() {
@@ -82,6 +86,12 @@ void VersionEdit::EncodeTo(std::string* dst) const {
     PutVarint64(dst, f.file_size);
     PutLengthPrefixedSlice(dst, f.smallest.Encode());
     PutLengthPrefixedSlice(dst, f.largest.Encode());
+    if (f.global_seqno != 0) {
+      // Recorded immediately after its kNewFile entry so an old reader that
+      // stops at "unknown tag" never mis-associates it with another file.
+      PutVarint32(dst, kNewFileGlobalSeqno);
+      PutVarint64(dst, f.global_seqno);
+    }
   }
 }
 
@@ -186,9 +196,21 @@ Status VersionEdit::DecodeFrom(const Slice& src) {
             GetVarint64(&input, &f.file_size) &&
             GetInternalKey(&input, &f.smallest) &&
             GetInternalKey(&input, &f.largest)) {
+          f.global_seqno = 0;
           new_files_.push_back(std::make_pair(level, f));
         } else {
           msg = "new-file entry";
+        }
+        break;
+
+      case kNewFileGlobalSeqno:
+        // Applies to the most recently decoded kNewFile entry.
+        if (!new_files_.empty() &&
+            GetVarint64(&input,
+                        &new_files_.back().second.global_seqno)) {
+          // Parsed successfully.
+        } else {
+          msg = "new-file global sequence number";
         }
         break;
 
@@ -258,6 +280,10 @@ std::string VersionEdit::DebugString() const {
     r.append(f.smallest.DebugString());
     r.append(" .. ");
     r.append(f.largest.DebugString());
+    if (f.global_seqno != 0) {
+      r.append(" global_seqno=");
+      AppendNumberTo(&r, f.global_seqno);
+    }
   }
   r.append("\n}\n");
   return r;

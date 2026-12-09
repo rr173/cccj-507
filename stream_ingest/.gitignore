@@ -1,0 +1,7 @@
+# Build artifacts produced by this module's Makefile.
+stream_ingest_test
+leveldb_ingest_helper
+ingest_crash_child
+example_stream_ingest
+*.o
+*.a
